@@ -1,11 +1,13 @@
-#include "HttpServer.hpp"
-#include "CorsMiddleware.hpp"
+#include "Http/HttpServer.hpp"
+#include "Http/CorsMiddleware.hpp"
+#include "Http/SubscriptionBroker.hpp"
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
+#include <boost/beast/websocket.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/json.hpp>
 #include <iostream>
@@ -14,12 +16,15 @@
 #include <vector>
 #include <chrono>
 #include <cctype>
+#include <atomic>
+#include <mutex>
 
 #include "JWT.hpp"
-#include "../Logger.hpp"
+#include "Logger.hpp"
 
 namespace beast = boost::beast;
 namespace bhttp = boost::beast::http;
+namespace bws = boost::beast::websocket;
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
 
@@ -56,6 +61,177 @@ namespace omnisphere::net
             {
                 threadPoolSize = std::max<std::size_t>(2, std::thread::hardware_concurrency());
             }
+        }
+
+        static std::string ExtractCookieValue(const std::string& cookieHeader, const std::string& name)
+        {
+            std::string key = name + "=";
+            size_t pos = cookieHeader.find(key);
+            if (pos == std::string::npos) return "";
+            size_t start = pos + key.size();
+            size_t end = cookieHeader.find(';', start);
+            std::string val = (end == std::string::npos) ? cookieHeader.substr(start) : cookieHeader.substr(start, end - start);
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) val.erase(val.begin());
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) val.pop_back();
+            return val;
+        }
+
+        static std::string ExtractTokenFromRequest(const bhttp::request<bhttp::string_body>& req)
+        {
+            auto authIt = req.find(bhttp::field::authorization);
+            if (authIt != req.end())
+            {
+                std::string authVal(authIt->value());
+                if (authVal.rfind("Bearer ", 0) == 0 || authVal.rfind("bearer ", 0) == 0)
+                    return authVal.substr(7);
+                return authVal;
+            }
+            auto cookieIt = req.find(bhttp::field::cookie);
+            if (cookieIt != req.end())
+            {
+                std::string cookieStr(cookieIt->value());
+                for (const char* cname : { "omni_token", "access_token", "jwt", "token" })
+                {
+                    std::string v = ExtractCookieValue(cookieStr, cname);
+                    if (!v.empty()) return v;
+                }
+            }
+            return "";
+        }
+
+        static void HandleWebSocketSession(
+            beast::tcp_stream stream,
+            bhttp::request<bhttp::string_body> upgradeReq,
+            std::string clientIp)
+        {
+            static std::atomic<uint64_t> wsCounter{ 1 };
+            std::string sessionId = "ws_" + std::to_string(wsCounter.fetch_add(1));
+            std::string initialToken = ExtractTokenFromRequest(upgradeReq);
+
+            try
+            {
+                stream.expires_never();
+                auto ws = std::make_shared<bws::stream<beast::tcp_stream>>(std::move(stream));
+                ws->set_option(bws::stream_base::timeout::suggested(beast::role_type::server));
+                ws->set_option(bws::stream_base::decorator([](bws::response_type& res) {
+                    res.set(bhttp::field::sec_websocket_protocol, "graphql-transport-ws");
+                }));
+
+                ws->accept(upgradeReq);
+
+                auto writeMx = std::make_shared<std::mutex>();
+                auto sendJson = [ws, writeMx](const std::string& payload) {
+                    std::lock_guard<std::mutex> lk(*writeMx);
+                    beast::error_code wec;
+                    ws->text(true);
+                    ws->write(asio::buffer(payload), wec);
+                };
+
+                std::string userCode;
+                bool initialized = false;
+
+                beast::flat_buffer wsBuffer;
+                for (;;)
+                {
+                    wsBuffer.clear();
+                    beast::error_code rec;
+                    ws->read(wsBuffer, rec);
+                    if (rec) break;
+
+                    std::string rawMsg = beast::buffers_to_string(wsBuffer.data());
+                    boost::system::error_code jec;
+                    auto parsed = boost::json::parse(rawMsg, jec);
+                    if (jec || !parsed.is_object()) continue;
+
+                    const auto& obj = parsed.as_object();
+                    if (!obj.contains("type") || !obj.at("type").is_string()) continue;
+                    std::string msgType(obj.at("type").as_string());
+
+                    if (msgType == "connection_init")
+                    {
+                        std::string token = initialToken;
+                        if (obj.contains("payload") && obj.at("payload").is_object())
+                        {
+                            const auto& pl = obj.at("payload").as_object();
+                            for (const char* k : { "authorization", "Authorization", "token", "accessToken" })
+                            {
+                                if (pl.contains(k) && pl.at(k).is_string())
+                                {
+                                    std::string v(pl.at(k).as_string());
+                                    if (v.rfind("Bearer ", 0) == 0 || v.rfind("bearer ", 0) == 0)
+                                        token = v.substr(7);
+                                    else if (!v.empty())
+                                        token = v;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!token.empty())
+                        {
+                            try
+                            {
+                                auto claims = omnisphere::utils::JWT::ValidateToken(token);
+                                if (claims.contains("sub") && claims.at("sub").is_string())
+                                    userCode = std::string(claims.at("sub").as_string());
+                                else if (claims.contains("UserCode") && claims.at("UserCode").is_string())
+                                    userCode = std::string(claims.at("UserCode").as_string());
+                            }
+                            catch (...)
+                            {
+                                userCode.clear();
+                            }
+                        }
+
+                        initialized = true;
+                        sendJson(R"({"type":"connection_ack"})");
+                    }
+                    else if (msgType == "ping")
+                    {
+                        sendJson(R"({"type":"pong"})");
+                    }
+                    else if (msgType == "subscribe" && initialized)
+                    {
+                        std::string subId = (obj.contains("id") && obj.at("id").is_string())
+                            ? std::string(obj.at("id").as_string()) : "";
+                        if (subId.empty() || !obj.contains("payload") || !obj.at("payload").is_object()) continue;
+
+                        const auto& pl = obj.at("payload").as_object();
+                        std::string queryStr = (pl.contains("query") && pl.at("query").is_string())
+                            ? std::string(pl.at("query").as_string()) : "";
+
+                        if (queryStr.find("OnNotification") != std::string::npos)
+                        {
+                            if (!userCode.empty())
+                            {
+                                SubscriptionBroker::Instance().Subscribe(
+                                    sessionId, subId, userCode, "notifications:" + userCode, sendJson);
+                            }
+                            else
+                            {
+                                boost::json::object errMsg;
+                                errMsg["id"] = subId;
+                                errMsg["type"] = "error";
+                                errMsg["payload"] = boost::json::array{ boost::json::object{{"message", "401 Unauthorized"}} };
+                                sendJson(boost::json::serialize(errMsg));
+                            }
+                        }
+                    }
+                    else if (msgType == "complete")
+                    {
+                        if (obj.contains("id") && obj.at("id").is_string())
+                        {
+                            SubscriptionBroker::Instance().Unsubscribe(sessionId, std::string(obj.at("id").as_string()));
+                        }
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                omnisphere::utils::Logger::LogWarning("HttpServer WS", "WebSocket closed [" + clientIp + "]: " + ex.what());
+            }
+
+            SubscriptionBroker::Instance().UnsubscribeSession(sessionId);
         }
 
         void HandleSession(tcp::socket socket)
@@ -101,6 +277,19 @@ namespace omnisphere::net
                     }
 
                     auto const& req = parser.get();
+
+                    // Upgrade a WebSocket (graphql-transport-ws) en hilo dedicado
+                    if (bws::is_upgrade(req))
+                    {
+                        auto upgradeReq = parser.release();
+                        std::thread(
+                            &Impl::HandleWebSocketSession,
+                            std::move(stream),
+                            std::move(upgradeReq),
+                            clientIp
+                        ).detach();
+                        return;
+                    }
 
                     res.version(req.version());
                     res.keep_alive(req.keep_alive());
