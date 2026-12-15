@@ -90,7 +90,7 @@ namespace omnisphere::net
             if (cookieIt != req.end())
             {
                 std::string cookieStr(cookieIt->value());
-                for (const char* cname : { "omni_token", "access_token", "jwt", "token" })
+                for (const char* cname : { "authToken", "omni_token", "access_token", "jwt", "token" })
                 {
                     std::string v = ExtractCookieValue(cookieStr, cname);
                     if (!v.empty()) return v;
