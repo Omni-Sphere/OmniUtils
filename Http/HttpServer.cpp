@@ -184,6 +184,20 @@ namespace omnisphere::net
                         }
 
                         initialized = true;
+                        if (!userCode.empty())
+                        {
+                            bool becameOnline = SubscriptionBroker::Instance().RegisterSessionUser(sessionId, userCode);
+                            if (becameOnline)
+                            {
+                                boost::json::object ev;
+                                ev["EventType"] = "USER_ONLINE";
+                                ev["UserCode"] = userCode;
+                                ev["IsOnline"] = true;
+                                boost::json::object dataPayload;
+                                dataPayload["OnInternalChatEvent"] = std::move(ev);
+                                SubscriptionBroker::Instance().Publish("internal_chat:presence", dataPayload);
+                            }
+                        }
                         sendJson(R"({"type":"connection_ack"})");
                     }
                     else if (msgType == "ping")
@@ -216,6 +230,24 @@ namespace omnisphere::net
                                 sendJson(boost::json::serialize(errMsg));
                             }
                         }
+                        else if (queryStr.find("OnInternalChatEvent") != std::string::npos)
+                        {
+                            if (!userCode.empty())
+                            {
+                                SubscriptionBroker::Instance().Subscribe(
+                                    sessionId, subId, userCode, "internal_chat:" + userCode, sendJson);
+                                SubscriptionBroker::Instance().Subscribe(
+                                    sessionId, subId, userCode, "internal_chat:presence", sendJson);
+                            }
+                            else
+                            {
+                                boost::json::object errMsg;
+                                errMsg["id"] = subId;
+                                errMsg["type"] = "error";
+                                errMsg["payload"] = boost::json::array{ boost::json::object{{"message", "401 Unauthorized"}} };
+                                sendJson(boost::json::serialize(errMsg));
+                            }
+                        }
                     }
                     else if (msgType == "complete")
                     {
@@ -231,7 +263,17 @@ namespace omnisphere::net
                 omnisphere::utils::Logger::LogWarning("HttpServer WS", "WebSocket closed [" + clientIp + "]: " + ex.what());
             }
 
-            SubscriptionBroker::Instance().UnsubscribeSession(sessionId);
+            std::string offlineUser = SubscriptionBroker::Instance().UnsubscribeSession(sessionId);
+            if (!offlineUser.empty())
+            {
+                boost::json::object ev;
+                ev["EventType"] = "USER_OFFLINE";
+                ev["UserCode"] = offlineUser;
+                ev["IsOnline"] = false;
+                boost::json::object dataPayload;
+                dataPayload["OnInternalChatEvent"] = std::move(ev);
+                SubscriptionBroker::Instance().Publish("internal_chat:presence", dataPayload);
+            }
         }
 
         void HandleSession(tcp::socket socket)
